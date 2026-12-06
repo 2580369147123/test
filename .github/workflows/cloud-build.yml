@@ -1,0 +1,67 @@
+name: hy-host cloud runtime build
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 解出源码工程
+        run: |
+          unzip -q hy-host-0.4.0-m3.zip -d src
+          echo "SRC=$PWD/src" >> $GITHUB_ENV
+          ls src
+
+      - name: 下载 Android NDK r27c
+        run: |
+          curl -L -o ndk.zip https://dl.google.com/android/repository/android-ndk-r27c-linux.zip
+          unzip -q ndk.zip
+          echo "NDK=$PWD/android-ndk-r27c" >> $GITHUB_ENV
+
+      - name: 编译自研 loader 与探针
+        run: |
+          CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang
+          mkdir -p out/arm64-v8a
+          $CC -static-pie -O2 -o out/arm64-v8a/libhy_loader.so src/android/jni/hy_loader.c
+          $CC -static-pie -O2 -o out/arm64-v8a/libhy_probe.so  src/android/jni/hy_probe.c
+          ls -l out/arm64-v8a
+
+      - name: 编译 Box64
+        continue-on-error: true
+        run: |
+          curl -L -o box64.tar.gz https://github.com/ptitSeb/box64/archive/refs/tags/v0.4.4.tar.gz
+          mkdir box64 && tar xzf box64.tar.gz -C box64 --strip-components=1
+          cmake -S box64 -B box64/build \
+            -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 \
+            -DANDROID_STL=c++_static -DARM64=ON -DBOX32=ON
+          cmake --build box64/build -j4
+          find box64/build -name 'box64' -type f -executable \
+            -exec cp {} out/arm64-v8a/libbox64.so \; -quit
+
+      - name: 打包产物
+        run: |
+          cd out && tar czf ../hy-host-native-arm64.tar.gz arm64-v8a/
+          sha256sum ../hy-host-native-arm64.tar.gz > ../hy-host-native-arm64.sha256
+
+      - name: 上传 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hy-host-native-arm64
+          path: hy-host-native-arm64.tar.gz
+
+      - name: 推回仓库
+        run: |
+          git config user.name hy-host-bot
+          git config user.email bot@hy-host
+          git add -f out/ || true
+          git commit -m "ci: arm64 native 产物" || true
+          git push || true
